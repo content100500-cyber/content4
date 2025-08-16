@@ -41,8 +41,6 @@ import matplotlib.dates as mdates
 
 load_dotenv()
 
-import aioredis
-
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
@@ -57,8 +55,6 @@ API_ID = os.getenv('API_ID')
 API_HASH = os.getenv('API_HASH')
 GOOGLE_API_KEY = os.getenv('GOOGLE_API_KEY')
 GOOGLE_CSE_ID = os.getenv('GOOGLE_CSE_ID')
-REDIS_HOST = os.getenv('REDIS_HOST', 'localhost')
-REDIS_PORT = int(os.getenv('REDIS_PORT', 6379))
 
 # Webhook settings
 RUN_MODE = os.getenv('RUN_MODE', 'polling')
@@ -101,7 +97,7 @@ POST_TEMPLATE = """
 Вот информация для поста:
 - Стиль поста: {style}
 - Цель поста: {goal}
-- Детальное описание целевой аудитории (используй эту информацию для стиля и содержания): 
+- Детальное описание целевой аудитории (используй эту информацию для стиля и содержания):
 {audience}
 - Основная тема (промпт): {prompt}
 - Призыв к действию: {cta}
@@ -164,8 +160,6 @@ telethon_lock = asyncio.Lock()
 openai_client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
 conn = sqlite3.connect(DB_PATH, check_same_thread=False)
 cursor = conn.cursor()
-redis = aioredis.from_url(f"redis://{REDIS_HOST}:{REDIS_PORT}", decode_responses=True)
-
 
 # =============================================================================
 # --- 6. СОСТОЯНИЯ FSM ---
@@ -203,7 +197,13 @@ class CampaignCreation(StatesGroup):
     post_count = State()
     interval = State()
     style = State()
+    start_time = State()
     confirm = State()
+
+
+class AddMediaOnTheFly(StatesGroup):
+    media_choice = State()
+    media_upload = State()
 
 
 class CopyPost(StatesGroup):
@@ -287,36 +287,31 @@ def setup_database():
         post_count INTEGER,
         interval TEXT,
         style TEXT,
-        posts_json TEXT
+        start_time TEXT,
+        status TEXT
+    )''')
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS campaign_posts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campaign_id INTEGER NOT NULL,
+        post_order INTEGER NOT NULL,
+        text TEXT,
+        media_json TEXT,
+        status TEXT NOT NULL,
+        scheduled_time TEXT,
+        message_id INTEGER,
+        media_request_token TEXT,
+        FOREIGN KEY (campaign_id) REFERENCES campaigns (id)
+    )''')
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS campaign_confirmation_requests (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        campaign_post_id INTEGER NOT NULL,
+        schedule_time TEXT NOT NULL,
+        FOREIGN KEY (campaign_post_id) REFERENCES campaign_posts (id)
     )''')
     conn.commit()
-
-
-async def generate_with_openai_cached(prompt_text: str, model: str = "gpt-3.5-turbo") -> str | None:
-    """
-    Проверяет кэш Redis перед вызовом OpenAI. Если результат есть в кэше,
-    возвращает его. В противном случае вызывает API и кэширует результат.
-    """
-    cache_key = f"openai_cache:{hash(prompt_text)}"
-    try:
-        cached_result = await redis.get(cache_key)
-        if cached_result:
-            logging.info(f"Cache hit for prompt: {prompt_text[:50]}...")
-            return cached_result
-    except Exception as e:
-        logging.error(f"Ошибка доступа к кэшу Redis: {e}")
-
-    logging.info(f"Cache miss for prompt: {prompt_text[:50]}...")
-    result = await generate_with_openai(prompt_text, model)
-
-    if result:
-        try:
-            # Кэшируем результат на 1 час (3600 секунд)
-            await redis.set(cache_key, result, ex=3600)
-        except Exception as e:
-            logging.error(f"Ошибка сохранения в кэш Redis: {e}")
-
-    return result
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(2))
@@ -333,28 +328,6 @@ async def generate_with_openai(prompt_text, model="gpt-3.5-turbo"):
         return None
 
 
-async def generate_multiple_variants_cached(prompt_text: str, n: int, model: str = "gpt-3.5-turbo") -> list[str] | None:
-    cache_key = f"openai_cache_variants:{hash(prompt_text)}"
-    try:
-        cached_result = await redis.get(cache_key)
-        if cached_result:
-            logging.info(f"Cache hit for multi-variant prompt: {prompt_text[:50]}...")
-            return json.loads(cached_result)
-    except Exception as e:
-        logging.error(f"Ошибка доступа к кэшу Redis: {e}")
-
-    logging.info(f"Cache miss for multi-variant prompt: {prompt_text[:50]}...")
-    result = await generate_multiple_variants(prompt_text, n, model)
-
-    if result:
-        try:
-            await redis.set(cache_key, json.dumps(result), ex=3600)
-        except Exception as e:
-            logging.error(f"Ошибка сохранения в кэш Redis: {e}")
-
-    return result
-
-
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(2))
 async def generate_multiple_variants(prompt_text, n, model="gpt-3.5-turbo"):
     """
@@ -365,7 +338,7 @@ async def generate_multiple_variants(prompt_text, n, model="gpt-3.5-turbo"):
     tasks = []
     for _ in range(n):
         # Каждый вызов generate_with_openai - это отдельный запрос
-        tasks.append(generate_with_openai_cached(prompt_text, model))  # Using cached version here
+        tasks.append(generate_with_openai(prompt_text, model))
 
     try:
         variants = await asyncio.gather(*tasks)
@@ -376,29 +349,6 @@ async def generate_multiple_variants(prompt_text, n, model="gpt-3.5-turbo"):
     except Exception as e:
         logging.error(f"Ошибка при выполнении нескольких запросов к OpenAI: {e}")
         return None
-
-
-async def generate_image_with_openai_cached(prompt: str, model: str = "dall-e-3", size: str = "1024x1024",
-                                            n: int = 1) -> str | None:
-    cache_key = f"openai_cache_image:{hash(prompt)}"
-    try:
-        cached_result = await redis.get(cache_key)
-        if cached_result:
-            logging.info(f"Cache hit for image prompt: {prompt[:50]}...")
-            return cached_result
-    except Exception as e:
-        logging.error(f"Ошибка доступа к кэшу Redis: {e}")
-
-    logging.info(f"Cache miss for image prompt: {prompt[:50]}...")
-    result = await generate_image_with_openai(prompt, model, size, n)
-
-    if result:
-        try:
-            await redis.set(cache_key, result, ex=3600)
-        except Exception as e:
-            logging.error(f"Ошибка сохранения в кэш Redis: {e}")
-
-    return result
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(2))
@@ -575,33 +525,38 @@ async def send_reminder_job(user_id, channel_id):
 
 
 def load_scheduled_jobs():
-    cursor.execute("SELECT id, user_id, channel_id, schedule_time FROM scheduled_posts")
-    jobs = cursor.fetchall()
     now = datetime.now(scheduler.timezone)
 
-    for job_id, user_id, channel_id, schedule_time_iso in jobs:
+    # Load direct publication jobs
+    cursor.execute("SELECT id, user_id, channel_id, schedule_time FROM scheduled_posts")
+    post_jobs = cursor.fetchall()
+    for job_id, user_id, channel_id, schedule_time_iso in post_jobs:
         schedule_time = datetime.fromisoformat(schedule_time_iso)
-
-        # Ensure the schedule_time is timezone-aware for correct comparison
         if schedule_time.tzinfo is None:
             schedule_time = scheduler.timezone.localize(schedule_time)
-
         if schedule_time < now:
             cursor.execute("DELETE FROM scheduled_posts WHERE id=?", (job_id,))
         else:
-            # Schedule the main post publication
             scheduler.add_job(publish_post_job, 'date', run_date=schedule_time, args=[job_id], id=job_id)
-
-            # Schedule the reminder if it's in the future
             reminder_time = schedule_time - timedelta(hours=1)
             if reminder_time > now:
                 scheduler.add_job(
-                    send_reminder_job,
-                    'date',
-                    run_date=reminder_time,
-                    args=[user_id, channel_id],
-                    id=f"{job_id}_reminder"
+                    send_reminder_job, 'date', run_date=reminder_time,
+                    args=[user_id, channel_id], id=f"{job_id}_reminder"
                 )
+
+    # Load campaign confirmation jobs
+    cursor.execute("SELECT id, schedule_time FROM campaign_confirmation_requests")
+    confirmation_jobs = cursor.fetchall()
+    for job_id, schedule_time_iso in confirmation_jobs:
+        schedule_time = datetime.fromisoformat(schedule_time_iso)
+        if schedule_time.tzinfo is None:
+            schedule_time = scheduler.timezone.localize(schedule_time)
+        if schedule_time < now:
+            cursor.execute("DELETE FROM campaign_confirmation_requests WHERE id=?", (job_id,))
+        else:
+            scheduler.add_job(request_media_for_post, 'date', run_date=schedule_time, args=[job_id], id=job_id)
+
     conn.commit()
 
 
@@ -768,12 +723,56 @@ async def campaign_style_selected(callback: types.CallbackQuery, state: FSMConte
     lang = callback.from_user.language_code
     style = callback.data.split("campaign_style_")[1]
     await state.update_data(campaign_style=style)
+    await state.set_state(CampaignCreation.start_time)
 
-    await callback.message.edit_text(get_text('campaign_generating', lang))
+    builder = InlineKeyboardBuilder()
+    builder.button(text=get_text('back', lang), callback_data="back_to_campaign_style")
+    builder.button(text=get_text('cancel', lang), callback_data="cancel_fsm")
+    builder.adjust(2)
+    await callback.message.edit_text(get_text('campaign_ask_start_time', lang), reply_markup=builder.as_markup())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "back_to_campaign_style")
+async def back_to_campaign_style(callback: types.CallbackQuery, state: FSMContext):
+    lang = callback.from_user.language_code
+    await state.set_state(CampaignCreation.style)
+    builder = InlineKeyboardBuilder()
+    builder.button(text=get_text('style_formal', lang), callback_data="campaign_style_formal")
+    builder.button(text=get_text('style_humorous', lang), callback_data="campaign_style_humorous")
+    builder.button(text=get_text('style_emotional', lang), callback_data="campaign_style_emotional")
+    builder.button(text=get_text('style_informative', lang), callback_data="campaign_style_informative")
+    builder.button(text=get_text('back', lang), callback_data="back_to_campaign_interval")
+    builder.button(text=get_text('cancel', lang), callback_data="cancel_fsm")
+    builder.adjust(2, 2, 2)
+    await callback.message.edit_text(get_text('campaign_ask_style', lang), reply_markup=builder.as_markup())
+    await callback.answer()
+
+
+@dp.message(CampaignCreation.start_time, F.text)
+async def campaign_start_time_entered(message: types.Message, state: FSMContext):
+    lang = message.from_user.language_code
+    try:
+        start_time = datetime.strptime(message.text, "%Y-%m-%d %H:%M")
+        localized_start_time = scheduler.timezone.localize(start_time)
+
+        if localized_start_time < datetime.now(scheduler.timezone):
+            await message.answer(get_text('schedule_invalid_date', lang))
+            return
+
+        await state.update_data(campaign_start_time=localized_start_time.isoformat())
+        await generate_campaign_flow(message, state)
+
+    except ValueError:
+        await message.answer(get_text('schedule_invalid_format', lang))
+
+
+async def generate_campaign_flow(message: types.Message, state: FSMContext):
+    lang = message.from_user.language_code
+    await message.answer(get_text('campaign_generating', lang))
+    await bot.send_chat_action(chat_id=message.chat.id, action='typing')
 
     data = await state.get_data()
-
-    # Get channel language and audience
     cursor.execute(
         "SELECT language, audience_profession, audience_location, audience_age, audience_interests FROM channels WHERE channel_id=?",
         (data['target_channel_id'],))
@@ -789,182 +788,392 @@ async def campaign_style_selected(callback: types.CallbackQuery, state: FSMConte
         audience=audience_full_description
     )
 
-    response_text = await generate_with_openai_cached(full_prompt)
+    response_text = await generate_with_openai(full_prompt)
 
     try:
-        # The AI must return a valid JSON list of strings
         posts = json.loads(response_text)
-        if not isinstance(posts, list) or not all(isinstance(p, str) for p in posts) or len(posts) != data[
-            'campaign_post_count']:
+        if not isinstance(posts, list) or not all(isinstance(p, str) for p in posts) or len(posts) != data['campaign_post_count']:
             raise json.JSONDecodeError("Invalid campaign format", response_text, 0)
 
         await state.update_data(campaign_posts=posts)
-
         preview_text = get_text('campaign_preview_header', lang) + "\n\n"
         for i, post_text in enumerate(posts):
             preview_text += f"**Пост {i + 1}**\n{clean_html(post_text)}\n\n---\n\n"
-            if len(preview_text) > 3500:  # Avoid hitting message length limit
-                await callback.message.answer(preview_text, parse_mode="Markdown")
+            if len(preview_text) > 3500:
+                await message.answer(preview_text, parse_mode="Markdown")
                 preview_text = ""
-
         if preview_text:
-            await callback.message.answer(preview_text, parse_mode="Markdown")
+            await message.answer(preview_text, parse_mode="Markdown")
 
         builder = InlineKeyboardBuilder()
         builder.button(text=get_text('campaign_confirm_button', lang), callback_data="campaign_schedule_confirm")
         builder.button(text=get_text('campaign_cancel_button', lang), callback_data="cancel_fsm")
-        await callback.message.answer(get_text('campaign_confirm_prompt', lang), reply_markup=builder.as_markup())
+        await message.answer(get_text('campaign_confirm_prompt', lang), reply_markup=builder.as_markup())
         await state.set_state(CampaignCreation.confirm)
 
     except (json.JSONDecodeError, TypeError, Exception) as e:
         logging.error(f"Ошибка парсинга или несоответствие ответа от AI для кампании: {e}\nОтвет: {response_text}")
-        await callback.message.edit_text(
+        await message.answer(
             "⚠️ Ошибка: Нейросеть вернула некорректный формат данных. Попробуйте изменить тему или стиль кампании и запустить заново.")
         await state.clear()
 
 
-@dp.callback_query(F.data == "campaign_schedule_confirm", StateFilter(CampaignCreation.confirm))
-async def campaign_confirm_schedule(callback: types.CallbackQuery, state: FSMContext):
-    lang = callback.from_user.language_code
-    await callback.message.edit_text("Планирую вашу кампанию...")
+async def request_media_for_post(job_id: str):
+    logging.info(f"Requesting media for campaign job {job_id}")
+    cursor.execute("SELECT user_id, campaign_post_id FROM campaign_confirmation_requests WHERE id=?", (job_id,))
+    req_data = cursor.fetchone()
+    if not req_data: return
+
+    user_id, campaign_post_id = req_data
+    token = str(uuid.uuid4())
+
+    # Store token in DB
+    cursor.execute("UPDATE campaign_posts SET media_request_token=? WHERE id=?", (token, campaign_post_id))
+    conn.commit()
+
+    lang = 'ru' # Default language
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text=get_text('media_upload_button', lang), callback_data=f"otf_media_upload_{token}")
+    builder.button(text=get_text('media_generate_button', lang), callback_data=f"otf_media_generate_{token}")
+    builder.button(text=get_text('media_search_button', lang), callback_data=f"otf_media_search_{token}")
+    builder.button(text=get_text('media_none_button', lang), callback_data=f"otf_media_none_{token}")
+    builder.adjust(1)
+
+    await bot.send_message(user_id, get_text('request_media_prompt', lang), reply_markup=builder.as_markup())
+
+    cursor.execute("DELETE FROM campaign_confirmation_requests WHERE id=?", (job_id,))
+    conn.commit()
+
+
+async def publish_on_the_fly_post(message_or_callback: types.Message | types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
+    campaign_post_id = data['on_the_fly_post_id']
 
-    posts = data['campaign_posts']
-    interval_days = 1 if data['campaign_interval'] == 'daily' else 7
-    start_time = datetime.now(scheduler.timezone) + timedelta(minutes=5)  # Start in 5 mins
+    cursor.execute(
+        "SELECT cp.text, c.channel_id FROM campaign_posts cp JOIN campaigns c ON cp.campaign_id = c.id WHERE cp.id=?",
+        (campaign_post_id,)
+    )
+    post_data = cursor.fetchone()
+    if not post_data:
+        msg_target = message_or_callback.message if isinstance(message_or_callback, types.CallbackQuery) else message_or_callback
+        await msg_target.answer("Error: Could not find post data.")
+        return
 
-    for i, post_text in enumerate(posts):
-        schedule_time = start_time + timedelta(days=i * interval_days)
-        post_id = str(uuid.uuid4())
+    text, channel_id = post_data
+    media_paths = data.get('final_media', [])
+    lang = 'ru'
 
-        cursor.execute(
-            "INSERT INTO scheduled_posts (id, user_id, channel_id, text, media, schedule_time) VALUES (?, ?, ?, ?, ?, ?)",
-            (post_id, callback.from_user.id, data['target_channel_id'], post_text, json.dumps([]),
-             schedule_time.isoformat())
-        )
-        conn.commit()
-
-        scheduler.add_job(publish_post_job, 'date', run_date=schedule_time, args=[post_id], id=post_id)
-
-        reminder_time = schedule_time - timedelta(hours=1)
-        if reminder_time > datetime.now(scheduler.timezone):
-            scheduler.add_job(
-                send_reminder_job, 'date', run_date=reminder_time,
-                args=[callback.from_user.id, data['target_channel_id']], id=f"{post_id}_reminder"
-            )
-
-    await callback.message.edit_text(get_text('campaign_scheduled', lang))
-    await state.clear()
-
-
-# --- Кампании ---
-
-@dp.message(F.text.in_([get_text('create_campaign_button', 'ru'), get_text('create_campaign_button', 'en')]))
-async def campaign_start(message: types.Message, state: FSMContext):
-    await state.set_state(CampaignCreation.channel_choice)
-    await select_channel_for_action(message, "campaign")
-
-
-@dp.callback_query(F.data.startswith("channel_selected_campaign_"))
-async def campaign_channel_selected(callback: types.CallbackQuery, state: FSMContext):
-    lang = callback.from_user.language_code
-    channel_id = callback.data.split("_")[-1]
-    await state.update_data(target_channel_id=channel_id)
-    await state.set_state(CampaignCreation.theme)
-
-    builder = InlineKeyboardBuilder()
-    builder.button(text=get_text('cancel', lang), callback_data="cancel_fsm")
-    await callback.message.edit_text(get_text('campaign_ask_theme', lang), reply_markup=builder.as_markup())
-
-
-@dp.message(CampaignCreation.theme, F.text)
-async def campaign_theme_entered(message: types.Message, state: FSMContext):
-    lang = message.from_user.language_code
-    await state.update_data(campaign_theme=message.text)
-    await state.set_state(CampaignCreation.post_count)
-
-    builder = InlineKeyboardBuilder()
-    builder.button(text=get_text('back', lang), callback_data="back_to_campaign_theme")
-    builder.button(text=get_text('cancel', lang), callback_data="cancel_fsm")
-    await message.answer(get_text('campaign_ask_post_count', lang), reply_markup=builder.as_markup())
-
-
-@dp.callback_query(F.data == "back_to_campaign_theme")
-async def back_to_campaign_theme(callback: types.CallbackQuery, state: FSMContext):
-    # This is the same as campaign_channel_selected
-    lang = callback.from_user.language_code
-    await state.set_state(CampaignCreation.theme)
-    builder = InlineKeyboardBuilder()
-    builder.button(text=get_text('cancel', lang), callback_data="cancel_fsm")
-    await callback.message.edit_text(get_text('campaign_ask_theme', lang), reply_markup=builder.as_markup())
-
-
-@dp.message(CampaignCreation.post_count, F.text)
-async def campaign_post_count_entered(message: types.Message, state: FSMContext):
-    lang = message.from_user.language_code
     try:
-        count = int(message.text)
-        if not 3 <= count <= 30:
-            raise ValueError
-        await state.update_data(campaign_post_count=count)
-        await state.set_state(CampaignCreation.interval)
+        await send_post_to_channel(channel_id, text, media_paths)
 
-        builder = InlineKeyboardBuilder()
-        builder.button(text=get_text('interval_daily', lang), callback_data="interval_daily")
-        builder.button(text=get_text('interval_weekly', lang), callback_data="interval_weekly")
-        builder.button(text=get_text('back', lang), callback_data="back_to_campaign_post_count")
-        builder.button(text=get_text('cancel', lang), callback_data="cancel_fsm")
-        builder.adjust(2, 2)
-        await message.answer(get_text('campaign_ask_interval', lang), reply_markup=builder.as_markup())
+        msg_target = message_or_callback.message if isinstance(message_or_callback, types.CallbackQuery) else message_or_callback
+        await msg_target.answer(get_text('post_approved_and_published', lang))
 
-    except (ValueError, TypeError):
-        await message.answer(get_text('campaign_invalid_post_count', lang))
+        cursor.execute("UPDATE campaign_posts SET status='published' WHERE id=?", (campaign_post_id,))
+        conn.commit()
+    except Exception as e:
+        msg_target = message_or_callback.message if isinstance(message_or_callback, types.CallbackQuery) else message_or_callback
+        await msg_target.answer(f"Ошибка публикации: {e}")
+    finally:
+        await state.clear()
+        for path in media_paths:
+            if os.path.exists(path): os.remove(path)
 
 
-@dp.callback_query(F.data.startswith("interval_"))
-async def campaign_interval_selected(callback: types.CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data.startswith("otf_media_"))
+async def on_the_fly_media_choice(callback: types.CallbackQuery, state: FSMContext):
+    parts = callback.data.split("_")
+    action = parts[2]
+    token = parts[3]
+    lang = 'ru'
+
+    # Validate token
+    cursor.execute("SELECT id, text FROM campaign_posts WHERE media_request_token=?", (token,))
+    post_data = cursor.fetchone()
+    if not post_data:
+        await callback.answer("This request is expired or invalid.", show_alert=True)
+        await callback.message.delete()
+        return
+
+    campaign_post_id, post_text = post_data
+
+    # Clear the token to prevent reuse
+    cursor.execute("UPDATE campaign_posts SET media_request_token=NULL WHERE id=?", (campaign_post_id,))
+    conn.commit()
+
+    # Set state and data
+    await state.set_state(AddMediaOnTheFly.media_choice)
+    await state.update_data(on_the_fly_post_id=campaign_post_id, post_text=post_text)
+
+    if action == "upload":
+        await state.set_state(AddMediaOnTheFly.media_upload)
+        await state.update_data(uploaded_media=[])
+        await callback.message.edit_text(
+            get_text('media_upload_prompt', lang),
+            reply_markup=InlineKeyboardBuilder().button(
+                text=get_text('done', lang),
+                callback_data="otf_upload_done"
+            ).as_markup()
+        )
+    elif action == "generate":
+        await callback.message.edit_text(get_text('media_generating_image', lang))
+        data = await state.get_data()
+        prompt = await generate_with_openai(IMAGE_PROMPT_TEMPLATE.format(text=data.get('post_text')))
+        image_url = await generate_image_with_openai(prompt) if prompt else None
+        image_path = await download_and_clean_image(image_url) if image_url else None
+        if not image_path:
+            await callback.message.answer(get_text('media_generation_failed', lang))
+            await state.clear()
+            return
+        await state.update_data(final_media=[image_path])
+        await publish_on_the_fly_post(callback, state)
+    elif action == "search":
+        await callback.message.edit_text(get_text('media_searching_google', lang))
+        data = await state.get_data()
+        query = await generate_with_openai(SEARCH_QUERY_TEMPLATE.format(text=data.get('post_text')))
+        image_url = await search_google_image(query)
+        image_path = await download_and_clean_image(image_url) if image_url else None
+        if not image_path:
+            await callback.message.answer(get_text('media_search_failed', lang).format(query=query))
+            await state.clear()
+            return
+        await state.update_data(final_media=[image_path])
+        await publish_on_the_fly_post(callback, state)
+    elif action == "none":
+        await state.update_data(final_media=[])
+        await publish_on_the_fly_post(callback, state)
+
+@dp.message(AddMediaOnTheFly.media_upload, F.photo)
+async def on_the_fly_media_upload_process(message: types.Message, state: FSMContext):
+    lang = 'ru'
+    data = await state.get_data()
+    media_list = data.get('uploaded_media', [])
+    if len(media_list) >= 8:
+        await message.answer(get_text('reg_photo_limit', lang))
+        return
+    file = await message.bot.get_file(message.photo[-1].file_id)
+    file_path = os.path.join(MEDIA_DIR, f"{uuid.uuid4()}.jpg")
+    await message.bot.download(file, destination=file_path)
+    media_list.append(file_path)
+    await state.update_data(uploaded_media=media_list)
+    await message.answer(get_text('reg_photo_added', lang).format(photo_count=len(media_list)))
+
+@dp.callback_query(F.data == "otf_upload_done", StateFilter(AddMediaOnTheFly.media_upload))
+async def on_the_fly_media_upload_done(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.update_data(final_media=data.get('uploaded_media', []))
+    await publish_on_the_fly_post(callback, state)
+
+@dp.callback_query(F.data == "campaign_schedule_confirm", StateFilter(CampaignCreation.confirm))
+async def campaign_confirm_and_schedule_new(callback: types.CallbackQuery, state: FSMContext):
     lang = callback.from_user.language_code
-    interval = callback.data.split("_")[1]
-    await state.update_data(campaign_interval=interval)
-    await state.set_state(CampaignCreation.style)
+    await callback.message.edit_text(get_text('campaign_launching', lang))
+    data = await state.get_data()
+    user_id = callback.from_user.id
+
+    try:
+        cursor.execute(
+            """INSERT INTO campaigns (user_id, channel_id, theme, post_count, interval, style, start_time, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                user_id, data['target_channel_id'], data['campaign_theme'],
+                data['campaign_post_count'], data['campaign_interval'], data['campaign_style'],
+                data['campaign_start_time'], 'active'
+            )
+        )
+        campaign_id = cursor.lastrowid
+
+        start_time = datetime.fromisoformat(data['campaign_start_time'])
+        interval_days = 1 if data['campaign_interval'] == 'daily' else 7
+        posts = data['campaign_posts']
+
+        for i, post_text in enumerate(posts):
+            cursor.execute(
+                """INSERT INTO campaign_posts (campaign_id, post_order, text, media_json, status)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (campaign_id, i, post_text, json.dumps([]), 'scheduled')
+            )
+            campaign_post_id = cursor.lastrowid
+
+            schedule_time = start_time + timedelta(days=i * interval_days)
+            job_id = str(uuid.uuid4())
+
+            cursor.execute(
+                "INSERT INTO campaign_confirmation_requests (id, user_id, campaign_post_id, schedule_time) VALUES (?, ?, ?, ?)",
+                (job_id, user_id, campaign_post_id, schedule_time.isoformat())
+            )
+            scheduler.add_job(request_media_for_post, 'date', run_date=schedule_time, args=[job_id], id=job_id)
+
+        conn.commit()
+        await callback.message.edit_text(get_text('campaign_launched', lang))
+        await state.clear()
+    except Exception as e:
+        logging.error(f"Ошибка при запуске кампании: {e}")
+        await callback.message.edit_text("Произошла ошибка при запуске кампании.")
+        await state.clear()
+
+
+
+
+# --- Аналитика (реализация через Telethon) ---
+async def request_media_for_post(job_id: str):
+    logging.info(f"Requesting media for campaign job {job_id}")
+    cursor.execute("SELECT user_id, campaign_post_id FROM campaign_confirmation_requests WHERE id=?", (job_id,))
+    req_data = cursor.fetchone()
+    if not req_data: return
+
+    user_id, campaign_post_id = req_data
+
+    state_context = FSMContext(storage=dp.storage, key=(bot.id, user_id, user_id))
+    await state_context.set_state(AddMediaOnTheFly.media_choice)
+
+    cursor.execute("SELECT text FROM campaign_posts WHERE id=?", (campaign_post_id,))
+    post_text = cursor.fetchone()[0]
+    await state_context.update_data(
+        on_the_fly_post_id=campaign_post_id,
+        post_text=post_text
+    )
+
+    lang = 'ru'
 
     builder = InlineKeyboardBuilder()
-    builder.button(text=get_text('style_formal', lang), callback_data="campaign_style_formal")
-    builder.button(text=get_text('style_humorous', lang), callback_data="campaign_style_humorous")
-    builder.button(text=get_text('style_emotional', lang), callback_data="campaign_style_emotional")
-    builder.button(text=get_text('style_informative', lang), callback_data="campaign_style_informative")
-    builder.button(text=get_text('back', lang), callback_data="back_to_campaign_interval")
-    builder.button(text=get_text('cancel', lang), callback_data="cancel_fsm")
-    builder.adjust(2, 2, 2)
-    await callback.message.edit_text(get_text('campaign_ask_style', lang), reply_markup=builder.as_markup())
+    builder.button(text=get_text('media_upload_button', lang), callback_data="otf_media_upload")
+    builder.button(text=get_text('media_generate_button', lang), callback_data="otf_media_generate")
+    builder.button(text=get_text('media_search_button', lang), callback_data="otf_media_search")
+    builder.button(text=get_text('media_none_button', lang), callback_data="otf_media_none")
+    builder.adjust(1)
 
-    # --- Аналитика (реализация через Telethon) ---
-    "SELECT timestamp, member_count FROM analytics_data WHERE channel_id=? ORDER BY timestamp ASC",
-    (channel_id,)
+    await bot.send_message(user_id, get_text('request_media_prompt', lang), reply_markup=builder.as_markup())
 
-)
-data = cursor.fetchall()
-if len(data) < 2:
-    return None
-timestamps, counts = zip(*data)
-dates = [datetime.fromisoformat(ts) for ts in timestamps]
-plt.style.use('dark_background')
-fig, ax = plt.subplots(figsize=(10, 6))
-ax.plot(dates, counts, marker='o', linestyle='-', color='#8E44AD')
-ax.set_title(f'Динамика подписчиков: {channel_name}', color='white', fontsize=16)
-ax.set_xlabel('Дата', color='white', fontsize=12)
-ax.set_ylabel('Кол-во подписчиков', color='white', fontsize=12)
-ax.grid(True, which='both', linestyle='--', linewidth=0.5, color='gray')
-ax.tick_params(axis='x', colors='white', rotation=45)
-ax.tick_params(axis='y', colors='white')
-plt.setp(ax.spines.values(), color='gray')
-ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
-ax.xaxis.set_major_locator(mdates.AutoDateLocator())
-fig.tight_layout()
-file_path = os.path.join(MEDIA_DIR, f"growth_{channel_id}_{uuid.uuid4()}.png")
-plt.savefig(file_path, facecolor=fig.get_facecolor())
-plt.close(fig)
-return file_path
+    cursor.execute("DELETE FROM campaign_confirmation_requests WHERE id=?", (job_id,))
+    conn.commit()
+
+
+async def publish_on_the_fly_post(message_or_callback: types.Message | types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    campaign_post_id = data['on_the_fly_post_id']
+
+    cursor.execute(
+        "SELECT cp.text, c.channel_id FROM campaign_posts cp JOIN campaigns c ON cp.campaign_id = c.id WHERE cp.id=?",
+        (campaign_post_id,)
+    )
+    post_data = cursor.fetchone()
+    if not post_data:
+        await message_or_callback.answer("Error: Could not find post data.")
+        return
+
+    text, channel_id = post_data
+    media_paths = data.get('final_media', [])
+    lang = 'ru'
+
+    try:
+        await send_post_to_channel(channel_id, text, media_paths)
+
+        message_to_edit = message_or_callback.message if isinstance(message_or_callback, types.CallbackQuery) else message_or_callback
+        await message_to_edit.answer(get_text('post_approved_and_published', lang))
+
+        cursor.execute("UPDATE campaign_posts SET status='published' WHERE id=?", (campaign_post_id,))
+        conn.commit()
+    except Exception as e:
+        await message_or_callback.answer(f"Ошибка публикации: {e}")
+    finally:
+        await state.clear()
+        for path in media_paths:
+            if os.path.exists(path): os.remove(path)
+
+
+@dp.callback_query(F.data.startswith("otf_media_"), StateFilter(AddMediaOnTheFly.media_choice))
+async def on_the_fly_media_choice(callback: types.CallbackQuery, state: FSMContext):
+    action = callback.data.split("_")[-1]
+    lang = 'ru'
+
+    if action == "upload":
+        await state.set_state(AddMediaOnTheFly.media_upload)
+        await state.update_data(uploaded_media=[])
+        await callback.message.edit_text(
+            get_text('media_upload_prompt', lang),
+            reply_markup=InlineKeyboardBuilder().button(
+                text=get_text('done', lang),
+                callback_data="otf_upload_done"
+            ).as_markup()
+        )
+    elif action == "generate":
+        await callback.message.edit_text(get_text('media_generating_image', lang))
+        data = await state.get_data()
+        prompt = await generate_with_openai(IMAGE_PROMPT_TEMPLATE.format(text=data.get('post_text')))
+        image_url = await generate_image_with_openai(prompt) if prompt else None
+        image_path = await download_and_clean_image(image_url) if image_url else None
+        if not image_path:
+            await callback.message.answer(get_text('media_generation_failed', lang))
+            await state.clear()
+            return
+        await state.update_data(final_media=[image_path])
+        await publish_on_the_fly_post(callback, state)
+    elif action == "search":
+        await callback.message.edit_text(get_text('media_searching_google', lang))
+        data = await state.get_data()
+        query = await generate_with_openai(SEARCH_QUERY_TEMPLATE.format(text=data.get('post_text')))
+        image_url = await search_google_image(query)
+        image_path = await download_and_clean_image(image_url) if image_url else None
+        if not image_path:
+            await callback.message.answer(get_text('media_search_failed', lang).format(query=query))
+            await state.clear()
+            return
+        await state.update_data(final_media=[image_path])
+        await publish_on_the_fly_post(callback, state)
+    elif action == "none":
+        await state.update_data(final_media=[])
+        await publish_on_the_fly_post(callback, state)
+
+@dp.message(AddMediaOnTheFly.media_upload, F.photo)
+async def on_the_fly_media_upload_process(message: types.Message, state: FSMContext):
+    lang = 'ru'
+    data = await state.get_data()
+    media_list = data.get('uploaded_media', [])
+    if len(media_list) >= 8:
+        await message.answer(get_text('reg_photo_limit', lang))
+        return
+    file = await message.bot.get_file(message.photo[-1].file_id)
+    file_path = os.path.join(MEDIA_DIR, f"{uuid.uuid4()}.jpg")
+    await message.bot.download(file, destination=file_path)
+    media_list.append(file_path)
+    await state.update_data(uploaded_media=media_list)
+    await message.answer(get_text('reg_photo_added', lang).format(photo_count=len(media_list)))
+
+@dp.callback_query(F.data == "otf_upload_done", StateFilter(AddMediaOnTheFly.media_upload))
+async def on_the_fly_media_upload_done(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.update_data(final_media=data.get('uploaded_media', []))
+    await publish_on_the_fly_post(callback, state)
+
+async def create_subscriber_growth_graph(channel_id: str, channel_name: str) -> str | None:
+    cursor.execute(
+        "SELECT timestamp, member_count FROM analytics_data WHERE channel_id=? ORDER BY timestamp ASC",
+        (channel_id,)
+    )
+    data = cursor.fetchall()
+    if len(data) < 2:
+        return None
+    timestamps, counts = zip(*data)
+    dates = [datetime.fromisoformat(ts) for ts in timestamps]
+    plt.style.use('dark_background')
+    fig, ax = plt.subplots(figsize=(10, 6))
+    ax.plot(dates, counts, marker='o', linestyle='-', color='#8E44AD')
+    ax.set_title(f'Динамика подписчиков: {channel_name}', color='white', fontsize=16)
+    ax.set_xlabel('Дата', color='white', fontsize=12)
+    ax.set_ylabel('Кол-во подписчиков', color='white', fontsize=12)
+    ax.grid(True, which='both', linestyle='--', linewidth=0.5, color='gray')
+    ax.tick_params(axis='x', colors='white', rotation=45)
+    ax.tick_params(axis='y', colors='white')
+    plt.setp(ax.spines.values(), color='gray')
+    ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+    fig.tight_layout()
+    file_path = os.path.join(MEDIA_DIR, f"growth_{channel_id}_{uuid.uuid4()}.png")
+    plt.savefig(file_path, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return file_path
 
 
 @dp.message(F.text.in_([get_text('analytics_button', 'ru'), get_text('analytics_button', 'en')]))
@@ -1113,7 +1322,6 @@ async def register_channel_start_new(callback: types.CallbackQuery, state: FSMCo
 
 @dp.message(RegisterChannel.getting_post, F.forward_from_chat)
 async def reg_post_forwarded(message: types.Message, state: FSMContext):
-    user_id = message.from_user.id
     channel_id = message.forward_from_chat.id
     lang = message.from_user.language_code
 
@@ -1121,7 +1329,7 @@ async def reg_post_forwarded(message: types.Message, state: FSMContext):
 
     try:
         # 1. Admin Verification using the bot itself
-        member = await bot.get_chat_member(chat_id=channel_id, user_id=user_id)
+        member = await bot.get_chat_member(chat_id=channel_id, user_id=bot.id)
         if member.status not in [ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR]:
             await message.answer(get_text('reg_admin_error', lang))
             await state.clear()
@@ -1134,7 +1342,7 @@ async def reg_post_forwarded(message: types.Message, state: FSMContext):
         chat_info = await bot.get_chat(chat_id=channel_id)
 
         await state.update_data(
-            user_id=user_id,
+            user_id=message.from_user.id,
             channel_id=str(channel_id),
             channel_name=chat_info.title,
             description=chat_info.description,
@@ -1358,8 +1566,8 @@ async def reg_language_selected(callback: types.CallbackQuery, state: FSMContext
     lang = callback.from_user.language_code
     try:
         cursor.execute("""
-            INSERT INTO channels (user_id, channel_name, channel_id, description, link, avatar, 
-                                  audience_profession, audience_location, audience_age, audience_interests, 
+            INSERT INTO channels (user_id, channel_name, channel_id, description, link, avatar,
+                                  audience_profession, audience_location, audience_age, audience_interests,
                                   channel_goal, language)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
@@ -1426,8 +1634,8 @@ async def create_from_channel_data(callback: types.CallbackQuery, state: FSMCont
     lang = callback.from_user.language_code
     data = await state.get_data()
     cursor.execute("""
-        SELECT audience_profession, audience_location, audience_age, audience_interests, channel_goal, link 
-        FROM channels 
+        SELECT audience_profession, audience_location, audience_age, audience_interests, channel_goal, link
+        FROM channels
         WHERE channel_id=?
     """, (data['target_channel_id'],))
     ch_data = cursor.fetchone()
@@ -1586,7 +1794,7 @@ async def generate_and_show_post_text(message: types.Message, state: FSMContext)
         language=language
     )
 
-    variants = await generate_multiple_variants_cached(full_prompt, n=3)
+    variants = await generate_multiple_variants(full_prompt, n=3)
 
     if not variants:  # If all requests failed, variants will be None or empty
         await message.answer(get_text('create_post_generation_error', lang))
@@ -1629,7 +1837,7 @@ async def select_variant(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.edit_text(get_text('post_embellishing', lang))
 
     # Add emojis and hashtags
-    embellished_text = await generate_with_openai_cached(
+    embellished_text = await generate_with_openai(
         EMOJI_HASHTAG_TEMPLATE.format(text=selected_text)
     )
 
@@ -1750,8 +1958,8 @@ async def process_copied_post(message: types.Message, state: FSMContext, msg):
 
     # Fetch audience and language for the target channel
     cursor.execute("""
-        SELECT language, audience_profession, audience_location, audience_age, audience_interests 
-        FROM channels 
+        SELECT language, audience_profession, audience_location, audience_age, audience_interests
+        FROM channels
         WHERE channel_id=?
     """, (data['target_channel_id'],))
     ch_data = cursor.fetchone()
@@ -1772,7 +1980,7 @@ async def process_copied_post(message: types.Message, state: FSMContext, msg):
         language=language,
         audience=audience_full_description
     )
-    new_text = await generate_with_openai_cached(prompt)
+    new_text = await generate_with_openai(prompt)
 
     if not new_text:
         await message.answer(get_text('copy_post_rewrite_failed', lang))
@@ -1961,7 +2169,14 @@ async def confirm_post_creation(message: types.Message, state: FSMContext, actio
 async def media_upload_start(callback: types.CallbackQuery, state: FSMContext):
     lang = callback.from_user.language_code
     action_type = callback.data.split('_')[-1]
-    await state.set_state(CreatePost.media_upload if action_type == "create" else CopyPost.media_upload)
+
+    if action_type == "create":
+        await state.set_state(CreatePost.media_upload)
+    elif action_type == "copy":
+        await state.set_state(CopyPost.media_upload)
+    elif action_type == "campaign_post":
+        await state.set_state(ConfigureCampaignPost.media_upload)
+
     await state.update_data(uploaded_media=[])
     await callback.message.edit_text(
         get_text('media_upload_prompt', lang),
@@ -1972,7 +2187,7 @@ async def media_upload_start(callback: types.CallbackQuery, state: FSMContext):
     )
 
 
-@dp.message(StateFilter(CreatePost.media_upload, CopyPost.media_upload), F.photo)
+@dp.message(StateFilter(CreatePost.media_upload, CopyPost.media_upload, AddMediaOnTheFly.media_upload), F.photo)
 async def media_upload_process(message: types.Message, state: FSMContext):
     lang = message.from_user.language_code
     data = await state.get_data()
@@ -1993,7 +2208,11 @@ async def media_upload_done(callback: types.CallbackQuery, state: FSMContext):
     action_type = callback.data.split('_')[-1]
     data = await state.get_data()
     await state.update_data(final_media=data.get('uploaded_media', []))
-    await confirm_post_creation(callback.message, state, action_type)
+
+    if action_type == "campaign_post":
+        await finalize_campaign_post_media_and_go_back(callback, state)
+    else:
+        await confirm_post_creation(callback.message, state, action_type)
 
 
 @dp.callback_query(F.data.startswith("media_generate_"))
@@ -2003,15 +2222,19 @@ async def media_generate(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await callback.message.edit_text(get_text('media_generating_image', lang))
     await bot.send_chat_action(chat_id=callback.message.chat.id, action='typing')
-    prompt = await generate_with_openai_cached(IMAGE_PROMPT_TEMPLATE.format(text=data.get('post_text')))
-    image_url = await generate_image_with_openai_cached(prompt) if prompt else None
+    prompt = await generate_with_openai(IMAGE_PROMPT_TEMPLATE.format(text=data.get('post_text')))
+    image_url = await generate_image_with_openai(prompt) if prompt else None
     image_path = await download_and_clean_image(image_url) if image_url else None
     if not image_path:
         await callback.message.answer(get_text('media_generation_failed', lang))
         await choose_media_options(callback.message, state, action_type)
         return
     await state.update_data(final_media=[image_path])
-    await confirm_post_creation(callback.message, state, action_type)
+
+    if action_type == "campaign_post":
+        await finalize_campaign_post_media_and_go_back(callback, state)
+    else:
+        await confirm_post_creation(callback.message, state, action_type)
 
 
 @dp.callback_query(F.data.startswith("media_search_"))
@@ -2021,7 +2244,7 @@ async def media_search(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await callback.message.edit_text(get_text('media_searching_google', lang))
     await bot.send_chat_action(chat_id=callback.message.chat.id, action='typing')
-    query = await generate_with_openai_cached(SEARCH_QUERY_TEMPLATE.format(text=data.get('post_text')))
+    query = await generate_with_openai(SEARCH_QUERY_TEMPLATE.format(text=data.get('post_text')))
 
     if not query:
         await callback.message.answer(get_text('media_search_query_failed', lang))
@@ -2043,21 +2266,32 @@ async def media_search(callback: types.CallbackQuery, state: FSMContext):
         return
 
     await state.update_data(final_media=[image_path])
-    await confirm_post_creation(callback.message, state, action_type)
+
+    if action_type == "campaign_post":
+        await finalize_campaign_post_media_and_go_back(callback, state)
+    else:
+        await confirm_post_creation(callback.message, state, action_type)
 
 
 @dp.callback_query(F.data == "media_original")
 async def media_original(callback: types.CallbackQuery, state: FSMContext):
+    action_type = "copy"  # This is always for copy
     data = await state.get_data()
     await state.update_data(final_media=[data.get('original_media_path')] if data.get('original_media_path') else [])
-    await confirm_post_creation(callback.message, state, "copy")
+
+    # This button doesn't appear in the campaign flow, so no special check is needed.
+    await confirm_post_creation(callback.message, state, action_type)
 
 
 @dp.callback_query(F.data.startswith("media_none_"))
 async def media_none(callback: types.CallbackQuery, state: FSMContext):
     action_type = callback.data.split('_')[-1]
     await state.update_data(final_media=[])
-    await confirm_post_creation(callback.message, state, action_type)
+
+    if action_type == "campaign_post":
+        await finalize_campaign_post_media_and_go_back(callback, state)
+    else:
+        await confirm_post_creation(callback.message, state, action_type)
 
 
 @dp.callback_query(F.data == "publish_now", StateFilter(CreatePost.confirm, CopyPost.confirm))
@@ -2072,7 +2306,7 @@ async def publish_now(callback: types.CallbackQuery, state: FSMContext):
         # Log the post to the database
         post_id = str(uuid.uuid4())
         cursor.execute(
-            """INSERT INTO published_posts (id, user_id, channel_id, text, media, publish_time, rating) 
+            """INSERT INTO published_posts (id, user_id, channel_id, text, media, publish_time, rating)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 post_id,
@@ -2231,17 +2465,18 @@ async def main():
     scheduler.start()
     load_scheduled_jobs()
 
-    # Регистрация хендлеров startup/shutdown для вебхука
-    dp.startup.register(on_startup)
-    dp.shutdown.register(on_shutdown)
-
     async with telethon_lock:
         await tg_client.start()
 
     logging.info("Бот запущен и готов к работе.")
 
     if RUN_MODE == 'webhook':
-        # Запуск в режиме вебхука
+        # --- Webhook Mode ---
+        logging.info("Запуск в режиме webhook...")
+        # Register startup/shutdown handlers ONLY for webhook mode
+        dp.startup.register(on_startup)
+        dp.shutdown.register(on_shutdown)
+
         app = web.Application()
         webhook_requests_handler = SimpleRequestHandler(
             dispatcher=dp,
@@ -2253,8 +2488,9 @@ async def main():
         logging.info(f"Запуск веб-сервера на порту {WEB_SERVER_PORT}")
         await web._run_app(app, port=WEB_SERVER_PORT, host="0.0.0.0")
     else:
-        # Запуск в режиме опроса (polling)
+        # --- Polling Mode ---
         logging.info("Запуск в режиме polling...")
+        # Ensure any existing webhook is deleted before starting polling
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(bot)
 
